@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Auto-Ontology fork contributors
+# SPDX-License-Identifier: Apache-2.0
+
 # Fork: OpenRouter / generic OpenAI-compatible gateways use ChatOpenAI.
 
 from __future__ import annotations
@@ -27,7 +30,9 @@ def test_openrouter_gets_the_openai_client() -> None:
 
 
 def test_extra_body_reaches_the_client(monkeypatch) -> None:
-    monkeypatch.setattr(llm_invoke, "_LLM_EXTRA_BODY", {"reasoning": {"enabled": False}})
+    monkeypatch.setattr(
+        llm_invoke, "_LLM_EXTRA_BODY", {"reasoning": {"enabled": False}}
+    )
     assert _build().extra_body == {"reasoning": {"enabled": False}}
 
 

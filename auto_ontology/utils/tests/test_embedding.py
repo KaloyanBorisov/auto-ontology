@@ -61,6 +61,19 @@ def _ok(request: httpx.Request, *, reverse: bool = False) -> httpx.Response:
     return httpx.Response(200, json={"object": "list", "data": data, "model": "m"})
 
 
+@pytest.fixture(autouse=True)
+def _no_embed_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a developer's own ``.env``, loaded by other tests, out of these."""
+    for name in (
+        "EMBED_DIMENSIONS",
+        "EMBED_QUERY_PREFIX",
+        "EMBED_PASSAGE_PREFIX",
+        "EMBED_NVIDIA_EXTRAS",
+        "EMBED_MAX_INPUT_CHARS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def endpoint(
     monkeypatch: pytest.MonkeyPatch,
@@ -211,6 +224,52 @@ def test_blank_texts_are_not_sent(endpoint) -> None:
 
     assert vectors == [_vector("a"), None, None, _vector("b")]
     assert json.loads(seen[0].content)["input"] == ["a", "b"]
+
+
+def test_an_inline_image_in_the_text_is_sent_as_text(endpoint: Endpoint) -> None:
+    """Two would make a multimodal endpoint reject the whole batch as images."""
+    seen = endpoint(_ok)
+    code = (
+        'return {"a": f"data:image/png;base64,{x}", "b": f"DATA:image/jpeg;base64,{y}"}'
+    )
+
+    embed_texts([code, "data: plain"], _params(), "passage")
+
+    sent = json.loads(seen[0].content)["input"]
+    assert sent[0] == code.replace("data:image", "data: image").replace(
+        "DATA:image", "data: image"
+    )
+    assert sent[1] == "data: plain"
+
+
+def test_an_inline_image_is_dropped_and_the_words_around_it_kept(
+    endpoint: Endpoint,
+) -> None:
+    """Embedded as text, its base64 would push the question past truncation."""
+    seen = endpoint(_ok)
+    turn = f"See ![chart](data:image/png;base64,{'iVBORw0KGgo' * 2000}==) why so low?"
+
+    embed_texts([turn], _params(), "passage")
+
+    assert json.loads(seen[0].content)["input"] == ["See ![chart]([image]) why so low?"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "data:image/png;charset=utf-8;base64,",
+        "data:image/svg+xml;name=chart.svg;charset=utf-8;base64,",
+    ],
+)
+def test_an_inline_image_with_mime_parameters_is_dropped(
+    endpoint: Endpoint, prefix: str
+) -> None:
+    seen = endpoint(_ok)
+    turn = f"See ![chart]({prefix}{'iVBORw0KGgo' * 2000}==) why so low?"
+
+    embed_texts([turn], _params(), "passage")
+
+    assert json.loads(seen[0].content)["input"] == ["See ![chart]([image]) why so low?"]
 
 
 def test_nothing_to_send_makes_no_request(endpoint) -> None:
@@ -491,7 +550,7 @@ def _openrouter(**overrides: Any) -> EmbedParams:
 
 
 def test_a_non_nvidia_endpoint_gets_no_nvidia_fields(endpoint, monkeypatch) -> None:
-    monkeypatch.setattr(embedding, "_EMBED_DIMENSIONS", 2048)
+    monkeypatch.setenv("EMBED_DIMENSIONS", "2048")
     seen = endpoint(_wide)
 
     embed_texts(["клиент"], _openrouter(), "passage")
@@ -506,7 +565,7 @@ def test_a_non_nvidia_endpoint_gets_no_nvidia_fields(endpoint, monkeypatch) -> N
 
 
 def test_nvidia_fields_can_be_forced_on(endpoint, monkeypatch) -> None:
-    monkeypatch.setattr(embedding, "_EMBED_NVIDIA_EXTRAS", "true")
+    monkeypatch.setenv("EMBED_NVIDIA_EXTRAS", "true")
     seen = endpoint(_ok)
 
     embed_texts(["orders"], _openrouter(), "query")
@@ -514,8 +573,10 @@ def test_nvidia_fields_can_be_forced_on(endpoint, monkeypatch) -> None:
     assert json.loads(seen[0].content)["input_type"] == "query"
 
 
-def test_a_wider_matryoshka_vector_is_cut_and_renormalised(endpoint, monkeypatch) -> None:
-    monkeypatch.setattr(embedding, "_EMBED_DIMENSIONS", 2048)
+def test_a_wider_matryoshka_vector_is_cut_and_renormalised(
+    endpoint, monkeypatch
+) -> None:
+    monkeypatch.setenv("EMBED_DIMENSIONS", "2048")
     endpoint(_wide)
 
     [vector] = embed_texts(["клиент"], _openrouter(), "passage")
@@ -526,7 +587,7 @@ def test_a_wider_matryoshka_vector_is_cut_and_renormalised(endpoint, monkeypatch
 
 
 def test_a_narrower_vector_is_zero_padded_exactly(endpoint, monkeypatch) -> None:
-    monkeypatch.setattr(embedding, "_EMBED_DIMENSIONS", 2048)
+    monkeypatch.setenv("EMBED_DIMENSIONS", "2048")
     endpoint(_narrow)
 
     [vector] = embed_texts(["клиент"], _openrouter(), "passage")
@@ -534,16 +595,24 @@ def test_a_narrower_vector_is_zero_padded_exactly(endpoint, monkeypatch) -> None
     assert vector == [0.6, 0.8] + [0.0] * 2046
 
 
-def test_without_dimensions_vectors_are_returned_as_is(endpoint) -> None:
+def test_without_dimensions_vectors_are_returned_as_is(endpoint, monkeypatch) -> None:
+    monkeypatch.delenv("EMBED_DIMENSIONS", raising=False)
     endpoint(_narrow)
 
     assert embed_texts(["x"], _openrouter(), "passage") == [[0.6, 0.8]]
 
 
-def test_a_too_wide_dimensions_setting_is_refused(monkeypatch) -> None:
-    monkeypatch.setattr(embedding, "_EMBED_DIMENSIONS", 4096)
-    with pytest.raises(RuntimeError, match="vector store holds 2048"):
-        embedding.fit_to_store([1.0] * 4096)
+def test_vectors_follow_the_width_of_the_vector_column(endpoint, monkeypatch) -> None:
+    """EMBED_DIMENSIONS sets both, so what is embedded always fits the table."""
+    from auto_ontology.vdb.postgres import PostgresVDB
+
+    monkeypatch.setenv("EMBED_DIMENSIONS", "1024")
+    endpoint(_wide)
+    store = PostgresVDB(connection_string="postgresql://user:pass@localhost:5432/db")
+
+    [vector] = embed_texts(["клиент"], _openrouter(), "passage")
+
+    assert vector is not None and len(vector) == store.vector_size == 1024
 
 
 @pytest.mark.parametrize(
@@ -553,8 +622,8 @@ def test_a_too_wide_dimensions_setting_is_refused(monkeypatch) -> None:
 def test_configured_prefixes_mark_the_role_in_the_text(
     endpoint, monkeypatch, input_type: str, expected: str
 ) -> None:
-    monkeypatch.setattr(embedding, "_EMBED_QUERY_PREFIX", "Instruct: find terms\nQuery: ")
-    monkeypatch.setattr(embedding, "_EMBED_PASSAGE_PREFIX", "")
+    monkeypatch.setenv("EMBED_QUERY_PREFIX", "Instruct: find terms\nQuery: ")
+    monkeypatch.setenv("EMBED_PASSAGE_PREFIX", "")
     seen = endpoint(_ok)
 
     embed_texts(["клиент"], _openrouter(), input_type)
@@ -563,7 +632,7 @@ def test_configured_prefixes_mark_the_role_in_the_text(
 
 
 def test_long_inputs_are_cut_client_side(endpoint, monkeypatch) -> None:
-    monkeypatch.setattr(embedding, "_EMBED_MAX_INPUT_CHARS", 5)
+    monkeypatch.setenv("EMBED_MAX_INPUT_CHARS", "5")
     seen = endpoint(_ok)
 
     embed_texts(["абвгдежзий"], _openrouter(), "passage")
@@ -576,3 +645,174 @@ def test_prefix_env_reads_backslash_n_as_newline(monkeypatch) -> None:
     assert embedding._env_prefix("EMBED_QUERY_PREFIX") == "Instruct: x\nQuery: "
     monkeypatch.delenv("EMBED_QUERY_PREFIX")
     assert embedding._env_prefix("EMBED_QUERY_PREFIX") is None
+
+
+# ---------------------------------------------------------------------------
+# Texts the endpoint rejects
+# ---------------------------------------------------------------------------
+
+
+def _rejecting(*bad: str, status: int = 422) -> Handler:
+    """Embed every request unless it carries one of *bad*; refuse those whole."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if any(text in bad for text in json.loads(request.content)["input"]):
+            return httpx.Response(status, json={"error": "input rejected"})
+        return _ok(request)
+
+    return handler
+
+
+# The ``endpoint`` fixture: installs a handler, returns the requests it saw.
+Endpoint = Callable[[Handler], list[httpx.Request]]
+
+
+def test_a_rejected_text_loses_only_its_own_row(
+    endpoint: Endpoint, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen = endpoint(_rejecting("bad"))
+    rows = _rows("a", "b", "bad", "c", "d", "e", "f", "g")
+
+    with caplog.at_level(logging.WARNING):
+        out = _embed_frame(pd.DataFrame(rows), _params())
+
+    embedded = [m["id"] for m in out["metadata"] if m.get("embedding")]
+    assert embedded == ["a", "b", "c", "d", "e", "f", "g"]
+    assert "embed_error" not in out.attrs
+    # The chunk, a probe, then halves down to the one text: 1 + 1 + 2 * log2(8).
+    assert len(seen) == 8
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "bad" in text and "422" in text
+
+
+def test_a_rejected_text_does_not_cost_its_chunk_in_batch_embed(
+    endpoint: Endpoint,
+) -> None:
+    endpoint(_rejecting("bad"))
+
+    out = batch_embed(_rows("a", "bad", "c"), _params())
+
+    assert [bool(m.get("embedding")) for m in out["metadata"]] == [True, False, True]
+
+
+def test_a_request_wide_rejection_still_fails_the_chunk_at_once(
+    endpoint: Endpoint,
+) -> None:
+    # Every request refused, the probe included: the request itself is wrong,
+    # so the chunk fails as before instead of being split text by text.
+    seen = endpoint(lambda request: httpx.Response(422, json={"error": "bad field"}))
+
+    out = _embed_frame(pd.DataFrame(_rows(*"abcdefgh")), _params())
+
+    assert not any(m.get("embedding") for m in out["metadata"])
+    assert "422" in out.attrs["embed_error"]
+    assert out.attrs["embed_error_fatal"] is True
+    assert len(seen) == 2
+
+
+def test_a_chunk_with_many_rejected_texts_fails_whole(
+    endpoint: Endpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(embedding, "_MAX_REJECTED_PER_CHUNK", 1)
+    endpoint(_rejecting("x", "y"))
+
+    out = _embed_frame(pd.DataFrame(_rows("a", "x", "b", "y")), _params())
+
+    assert not any(m.get("embedding") for m in out["metadata"])
+    assert out.attrs["embed_error_fatal"] is True
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_auth_and_path_errors_are_not_split(endpoint: Endpoint, status: int) -> None:
+    seen = endpoint(lambda request: httpx.Response(status, json={"error": "no"}))
+
+    out = _embed_frame(pd.DataFrame(_rows(*"abcd")), _params())
+
+    assert out.attrs["embed_error_fatal"] is True
+    assert len(seen) == 1
+
+
+def test_a_chunk_whose_every_text_is_refused_is_not_retried(
+    endpoint: Endpoint, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The probe goes through but every text is refused on its own. Retrying
+    # would only send the same texts to be refused again, so the chunk fails
+    # at once, as a refused chunk did before splitting, and still names its rows.
+    seen = endpoint(_rejecting("x", "y"))
+    slept: list[float] = []
+
+    with caplog.at_level(logging.WARNING):
+        out = _embed_with_retry(
+            lambda part: _embed_frame(part, _params()),
+            pd.DataFrame(_rows("x", "y")),
+            label="chunk 1/1",
+            sleep=slept.append,
+        )
+
+    assert out is not None
+    assert not any(m.get("embedding") for m in out["metadata"])
+    assert out.attrs["embed_error_fatal"] is True
+    assert "422" in out.attrs["embed_error"]
+    assert slept == []
+    # One attempt: the chunk, the probe, then one request per text.
+    assert len(seen) == 4
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "refused row x" in text and "refused row y" in text
+
+
+def test_refused_texts_are_found_when_a_chunk_spans_several_requests(
+    endpoint: Endpoint,
+) -> None:
+    # As in production, a chunk is several requests sent at once (here 2 texts
+    # each, 4 at a time), and the first refused one fails the chunk.
+    endpoint(_rejecting("c", "h"))
+    texts = list("abcdefghij")
+
+    out = _embed_frame(
+        pd.DataFrame(_rows(*texts)),
+        _params(inference_batch_size=2, nim_http_max_concurrent=4),
+    )
+
+    embedded = [m["id"] for m in out["metadata"] if m.get("embedding")]
+    assert embedded == [t for t in texts if t not in ("c", "h")]
+    assert "embed_error" not in out.attrs
+
+
+def test_a_split_that_finds_no_refused_text_says_so(
+    endpoint: Endpoint, caplog: pytest.LogCaptureFixture
+) -> None:
+    # An endpoint that refuses any request of more than one text but takes each
+    # text alone: every row is embedded, and the extra requests are logged.
+    def one_at_a_time(request: httpx.Request) -> httpx.Response:
+        if len(json.loads(request.content)["input"]) > 1:
+            return httpx.Response(413, json={"error": "too many inputs"})
+        return _ok(request)
+
+    endpoint(one_at_a_time)
+
+    with caplog.at_level(logging.WARNING):
+        out = _embed_frame(pd.DataFrame(_rows(*"abcd")), _params())
+
+    assert all(m.get("embedding") for m in out["metadata"])
+    assert "embed_error" not in out.attrs
+    [warning] = [r.getMessage() for r in caplog.records]
+    assert "none of the texts on its own" in warning and "413" in warning
+
+
+def test_embed_settings_are_read_when_asked_for_not_when_the_module_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``python -m`` imports this module (through its package) before it loads
+    ``.env``; settings captured at import would be the defaults, and every row the
+    command wrote would carry the wrong model."""
+    from auto_ontology.utils.embedding import get_embed_params
+
+    monkeypatch.setenv("EMBED_MODEL", "a-model-set-after-import")
+    monkeypatch.setenv("EMBED_ENDPOINT", "https://embed.example/v1")
+    monkeypatch.setenv("EMBED_API_KEY", "a-key")
+
+    params = get_embed_params()
+
+    assert params.model_name == "a-model-set-after-import"
+    assert params.embed_invoke_url == "https://embed.example/v1"
+    assert params.api_key == "a-key"

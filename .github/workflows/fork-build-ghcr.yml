@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Auto-Ontology fork contributors
+# SPDX-License-Identifier: Apache-2.0
+
 # Fork-only workflow (KaloyanBorisov/auto-ontology).
 #
 # Manually builds the three Auto Ontology images from this fork and pushes them

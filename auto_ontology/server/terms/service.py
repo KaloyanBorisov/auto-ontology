@@ -12,6 +12,8 @@ from typing import Any
 from auto_ontology.dal import attributes as attributes_dal
 from auto_ontology.dal import sql_attributes as sql_attr_dal
 from auto_ontology.dal import terms as terms_dal
+from auto_ontology.dal.column_attribute_reviews import record_column_review
+from auto_ontology.dal.session import write_transaction
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
 from auto_ontology.semantic.embed import build_semantic_embedder
 from auto_ontology.server.datasources import service as datasources_service
@@ -31,6 +33,9 @@ def list_terms_page(
     search: str | None = None,
     skip: int = 0,
     limit: int | None = None,
+    filters: terms_dal.TermFilters | None = None,
+    sort_by: str = "name",
+    descending: bool = False,
 ) -> dict[str, Any]:
     """Assemble one page of the Terms list with its per-card count breakdowns.
 
@@ -54,6 +59,9 @@ def list_terms_page(
         data_ids_by_zone=data_ids_by_zone,
         skip=skip,
         limit=limit,
+        filters=filters,
+        sort_by=sort_by,
+        descending=descending,
     )
     # `terms` only holds every matching term when neither paging argument was
     # given — a `skip` alone (no `limit`) still returns a partial read, so it
@@ -62,7 +70,10 @@ def list_terms_page(
     page_term_ids = [term["id"] for term in terms] if paged else None
     total = (
         terms_dal.count_terms(
-            zone_ids=zone_ids, search=search, data_ids_by_zone=data_ids_by_zone
+            zone_ids=zone_ids,
+            search=search,
+            data_ids_by_zone=data_ids_by_zone,
+            filters=filters,
         )
         if paged
         else len(terms)
@@ -105,11 +116,16 @@ def update_column_attribute(
     that Column (same path as catalog column edit), re-embeds the Column in
     the data VDB, then re-embeds this ColumnAttribute in the semantic VDB.
 
-    The certification flag carries no embedding content, so a
-    certification-only update skips the VDB refresh entirely.
+    Neither the certification flag nor the description is embedding content —
+    the attribute embeds its column's description — so an update touching only
+    those skips the VDB refresh entirely.
+
+    Certifying records the owning column the attribute is reviewed against, in
+    the same transaction, so a later refresh can tell when it changes.
 
     Raises ``ValueError`` when the owning Column's declared SQL type does not
-    accept hand-written samples.
+    accept hand-written samples, or when certifying an attribute that has no
+    owning Column.
     """
     if sample_values is not None:
         # Refused ahead of the metadata write below, so a rejected patch does
@@ -122,22 +138,23 @@ def update_column_attribute(
             if error is not None:
                 raise ValueError(error)
 
-    row = attributes_dal.update_column_attribute(
-        attr_id,
-        term_id,
-        name=name,
-        description=description,
-        certified=certified,
-        modified_by=modified_by,
-        touch=touch,
-    )
-    if row is None:
-        return None
+    with write_transaction():
+        row = attributes_dal.update_column_attribute(
+            attr_id,
+            term_id,
+            name=name,
+            description=description,
+            certified=certified,
+            modified_by=modified_by,
+            touch=touch,
+        )
+        if row is None:
+            return None
+        if certified is True:
+            record_column_review(attr_id)
+            row = {**row, "review_status": "current", "certified": True}
 
-    content_changed = (
-        name is not None or description is not None or sample_values is not None
-    )
-    if not content_changed:
+    if name is None and sample_values is None:
         row["sample_values"] = stringify_sample_values(row.get("sample_values"))
         return row
 
@@ -159,13 +176,14 @@ def update_column_attribute(
     else:
         row["sample_values"] = stringify_sample_values(row.get("sample_values"))
 
-    embedder = build_semantic_embedder(row.get("database_name") or "", reset=False)
+    embedder = build_semantic_embedder(row.get("database_name") or "")
     if embedder is not None:
         embedder.vdb.delete_by_id(attr_id)
         attr = {
             "id": row["id"],
             "name": row["name"],
-            "description": row.get("description"),
+            "column_description": row.get("column_description"),
+            "family_prefix": row.get("family_prefix"),
             "term_name": row.get("term_name"),
             "source_column": row.get("source_column"),
             "sample_values": row.get("sample_values"),
@@ -189,7 +207,7 @@ def refresh_term_embeddings(term_id: str, *, refresh_dependent_attrs: bool) -> N
     if term is None:
         return
 
-    embedder = build_semantic_embedder(term.get("database_name") or "", reset=False)
+    embedder = build_semantic_embedder(term.get("database_name") or "")
     if embedder is None:
         return
 

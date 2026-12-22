@@ -24,6 +24,7 @@ import itertools
 import logging
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -53,15 +54,9 @@ InputType = Literal["passage", "query"]
 # ``nvidia/nemotron-3.5-embed-1b`` on build.nvidia.com honours ``input_type``.
 _TEXT_PREFIXED_MODELS = ("nemotron-3.5-embed-1b-nvfp4",)
 
-# Each field falls back to DEFAULT_MODELS_<field>.
-_EMBED_ENDPOINT = resolve("EMBED", "ENDPOINT")
-_EMBED_MODEL = resolve("EMBED", "MODEL")
-_EMBED_API_KEY = resolve("EMBED", "API_KEY")
-
-# --- Non-NVIDIA embedding models (e.g. Qwen3 Embedding via OpenRouter) -------
+# --- Non-NVIDIA embedding models (fork; e.g. Qwen3 Embedding via OpenRouter) --
 #
-# The vector store column is fixed at this width (see PostgresVDB.vector_size).
-STORE_VECTOR_SIZE = 2048
+# Read per call and not at import, for the reason in :func:`get_embed_params`.
 
 
 def _env_int(name: str) -> int | None:
@@ -77,60 +72,41 @@ def _env_prefix(name: str) -> str | None:
     return os.environ[name].replace("\\n", "\n")
 
 
-# Set it (to 2048) for any model whose native width is not the store's. It is
-# sent as the OpenAI ``dimensions`` field, and every returned vector is then
-# fitted to the store: a Matryoshka model wider than the store (Qwen3 Embedding
-# 8B is 4096) is shortened here if a provider ignores the field -- the same
-# operation, keep the leading dims and re-normalise -- and a narrower one is
-# zero-padded, which leaves cosine similarity exact.
-_EMBED_DIMENSIONS = _env_int("EMBED_DIMENSIONS")
-
-# Instruction prefixes for asymmetric models that take the query/passage role in
-# the text rather than through NVIDIA's ``input_type`` field.
-_EMBED_QUERY_PREFIX = _env_prefix("EMBED_QUERY_PREFIX")
-_EMBED_PASSAGE_PREFIX = _env_prefix("EMBED_PASSAGE_PREFIX")
-
-# NVIDIA's extra request fields (input_type, truncate, modality). "auto" sends
-# them only to NVIDIA endpoints and models; other providers may reject them.
-_EMBED_NVIDIA_EXTRAS = os.environ.get("EMBED_NVIDIA_EXTRAS", "auto").strip().lower()
-
-# Client-side input cap in characters, for endpoints that ignore ``truncate``
-# and reject an over-long input (failing its whole batch).
-_EMBED_MAX_INPUT_CHARS = _env_int("EMBED_MAX_INPUT_CHARS")
-
-
 def _sends_nvidia_extras(params: "EmbedParams") -> bool:
-    if _EMBED_NVIDIA_EXTRAS in ("true", "1", "yes"):
+    """Whether to send NVIDIA's request fields (input_type, truncate, modality).
+
+    ``EMBED_NVIDIA_EXTRAS`` is ``true``, ``false`` or ``auto`` (the default),
+    which sends them only to NVIDIA endpoints and models; other providers may
+    reject them.
+    """
+    setting = os.environ.get("EMBED_NVIDIA_EXTRAS", "auto").strip().lower()
+    if setting in ("true", "1", "yes"):
         return True
-    if _EMBED_NVIDIA_EXTRAS in ("false", "0", "no"):
+    if setting in ("false", "0", "no"):
         return False
     url = params.embed_invoke_url.lower()
     return "nvidia.com" in url or params.model_name.lower().startswith("nvidia/")
 
 
-def fit_to_store(vector: list[float], width: int = STORE_VECTOR_SIZE) -> list[float]:
+def fit_to_width(vector: list[float], width: int) -> list[float]:
     """Make *vector* exactly *width* long without changing what cosine ranks.
 
-    Narrower vectors are zero-padded, which leaves every dot product and norm
-    unchanged, so cosine similarity is exact. Wider vectors are cut to their
-    leading *width* dimensions and re-normalised -- correct only for
-    Matryoshka-trained models, which is what setting ``EMBED_DIMENSIONS``
-    declares.
+    *width* is ``EMBED_DIMENSIONS``, which also sets the vector column's width
+    (see ``PostgresVDB.vector_size``). Narrower vectors are zero-padded, which
+    leaves every dot product and norm unchanged, so cosine similarity is exact.
+    Wider vectors are cut to their leading *width* dimensions and re-normalised
+    -- correct only for Matryoshka-trained models, for a provider that ignores
+    the ``dimensions`` request field.
     """
     n = len(vector)
     if n == width:
         return vector
     if n < width:
         return vector + [0.0] * (width - n)
-    if _EMBED_DIMENSIONS is not None and _EMBED_DIMENSIONS > width:
-        raise RuntimeError(
-            f"Embedding model returned {n} dimensions but the vector store holds "
-            f"{width}. For a Matryoshka model set EMBED_DIMENSIONS={width}; "
-            "otherwise pick a model that is at most this wide."
-        )
     head = vector[:width]
     norm = math.sqrt(sum(x * x for x in head)) or 1.0
     return [x / norm for x in head]
+
 
 # Per-request retries inside the client, for 408/409/429/5xx and dropped
 # connections. They back off for seconds; the chunk-level retry below is the
@@ -153,6 +129,17 @@ _RETRY_ATTEMPTS = 4
 _RETRY_BASE_SECONDS = 15.0
 _RETRY_MAX_SECONDS = 120.0
 
+# Statuses an endpoint may give a single text it refuses -- a content screen's
+# 422, an input it cannot take -- which fail the whole request carrying it. A
+# chunk refused with one of these is split down to the texts at fault, so only
+# their rows go unembedded. Past _MAX_REJECTED_PER_CHUNK such texts the chunk
+# is failed whole: the endpoint is refusing the chunk, not a few texts.
+_INPUT_REJECTED_STATUSES = (400, 413, 422)
+_MAX_REJECTED_PER_CHUNK = 16
+# Sent once before splitting, to tell a refused text from a request that is
+# wrong whatever it carries (a bad field, say), which fails at once as before.
+_PROBE_TEXT = "probe"
+
 # Why a chunk came back unembedded, kept on the frame rather than on every row.
 _ERROR_ATTR = "embed_error"
 # Set when retrying cannot help: the request is wrong (bad key, unknown model,
@@ -173,11 +160,34 @@ class EmbedParams:
     request_timeout_s: float = 600.0
 
 
+#: Metadata key recording which model produced a row's vector.
+EMBED_MODEL_KEY = "embed_model"
+
+
+def stamp_embed_model(rows: "list[dict[str, Any]]", params: EmbedParams) -> None:
+    """Record, on each row's metadata, the model that is about to embed it.
+
+    Lets a later ingest tell a vector made by another model from one that is
+    merely old. Every writer of catalog rows should call this; a row without the
+    stamp is taken to be current, so an unstamped writer hides a model change.
+    """
+    for row in rows:
+        row.setdefault("metadata", {})[EMBED_MODEL_KEY] = params.model_name
+
+
 def get_embed_params() -> EmbedParams:
+    """The embedding settings as the environment holds them *now*.
+
+    Resolved per call, not once at import: a command run as ``python -m`` has this
+    module imported (through its package) before it loads ``.env``, and settings
+    captured by then would silently be the defaults -- a different model than the
+    one configured, stamped onto every row it writes. Each field falls back to
+    DEFAULT_MODELS_<field>.
+    """
     return EmbedParams(
-        embed_invoke_url=_EMBED_ENDPOINT,
-        model_name=_EMBED_MODEL,
-        api_key=_EMBED_API_KEY,
+        embed_invoke_url=resolve("EMBED", "ENDPOINT"),
+        model_name=resolve("EMBED", "MODEL"),
+        api_key=resolve("EMBED", "API_KEY"),
     )
 
 
@@ -225,12 +235,36 @@ def _client(params: EmbedParams) -> OpenAI:
 
 
 def _text_prefix(model_name: str, input_type: InputType) -> str:
-    configured = _EMBED_QUERY_PREFIX if input_type == "query" else _EMBED_PASSAGE_PREFIX
+    configured = _env_prefix(f"EMBED_{input_type.upper()}_PREFIX")
     if configured is not None:
         return configured
     if any(model in model_name for model in _TEXT_PREFIXED_MODELS):
         return f"{input_type}: "
     return ""
+
+
+#: The start of an inline image. A multimodal endpoint reads one anywhere in a
+#: text as an attached image, whatever ``modality`` says, and rejects the whole
+#: request for a text that has two -- code that builds a data URI is enough.
+#: Every text embedded here is rewritten, not just conversation turns, so a
+#: stored vector is of the rewritten text and a query must be embedded here too.
+#: Not anchored to a word start: the endpoint finds the prefix inside a word as
+#: well (``metadata:image/...``), and breaking it there costs one space.
+_INLINE_IMAGE = re.compile(r"data:(?=image/)", re.IGNORECASE)
+
+#: A whole inline image: its base64 would fill the input as text, and
+#: ``truncate="END"`` would cut the words after it -- often the question. Any
+#: MIME parameters may come before ``;base64``, as in
+#: ``data:image/png;charset=utf-8;base64,``.
+_IMAGE_PAYLOAD = re.compile(
+    r"data:image/[\w.+-]+(?:;[\w.+-]+=[^;,\s]*)*;base64,[A-Za-z0-9+/]{64,}={0,2}",
+    re.IGNORECASE,
+)
+
+
+def _no_inline_images(text: str) -> str:
+    """*text* with every inline image dropped and every inline-image prefix broken."""
+    return _INLINE_IMAGE.sub("data: ", _IMAGE_PAYLOAD.sub("[image]", text))
 
 
 def embed_texts(
@@ -261,16 +295,19 @@ def embed_texts(
         client = client.with_options(max_retries=retries)
     batches = list(itertools.batched(to_send, max(1, params.inference_batch_size)))
     prefix = _text_prefix(params.model_name, input_type)
+    dimensions = _env_int("EMBED_DIMENSIONS")
+    # For endpoints that ignore ``truncate`` and reject an over-long input.
+    max_chars = _env_int("EMBED_MAX_INPUT_CHARS")
 
     def _embed_batch(indices: tuple[int, ...]) -> None:
-        inputs = [prefix + stripped[i] for i in indices]
-        if _EMBED_MAX_INPUT_CHARS:
-            inputs = [text[:_EMBED_MAX_INPUT_CHARS] for text in inputs]
+        inputs = [prefix + _no_inline_images(stripped[i]) for i in indices]
+        if max_chars:
+            inputs = [text[:max_chars] for text in inputs]
         response = client.embeddings.create(
             model=params.model_name,
             input=inputs,
             encoding_format="float",
-            dimensions=_EMBED_DIMENSIONS if _EMBED_DIMENSIONS else Omit(),
+            dimensions=dimensions if dimensions else Omit(),
             extra_body=(
                 {
                     "input_type": input_type,
@@ -296,7 +333,7 @@ def embed_texts(
             vector = list(item.embedding)
             # Opt-in, so NVIDIA's native 2048-wide models are untouched.
             vectors[indices[item.index]] = (
-                fit_to_store(vector) if _EMBED_DIMENSIONS else vector
+                fit_to_width(vector, dimensions) if dimensions else vector
             )
 
     if len(batches) == 1:
@@ -325,12 +362,67 @@ def _is_fatal(exc: Exception) -> bool:
     )
 
 
+def _rejects_input(exc: Exception) -> bool:
+    """Whether *exc* may be the endpoint refusing one of the texts sent."""
+    return (
+        isinstance(exc, APIStatusError) and exc.status_code in _INPUT_REJECTED_STATUSES
+    )
+
+
+def _embed_around_rejected(
+    texts: list[str], params: EmbedParams, refusal: Exception
+) -> tuple[list[list[float] | None], dict[int, str]]:
+    """Embed *texts*, whose request was refused with *refusal*, skipping the texts at fault.
+
+    Splits the texts in halves, and refused halves again, down to the single
+    texts the endpoint refuses. Returns the vectors (``None`` for a refused
+    text) and why each refused text was refused, by index. Raises *refusal*
+    when the endpoint refuses a one-word probe too, or more than
+    ``_MAX_REJECTED_PER_CHUNK`` texts: then the request is wrong, not a text.
+    Any other error is raised as is, for the caller's retry.
+    """
+    try:
+        embed_texts([_PROBE_TEXT], params, "passage")
+    except Exception as exc:
+        if _rejects_input(exc):
+            raise refusal from exc
+        raise
+
+    vectors: list[list[float] | None] = [None] * len(texts)
+    refused: dict[int, str] = {}
+
+    def _embed(indices: range) -> None:
+        try:
+            got = embed_texts([texts[i] for i in indices], params, "passage")
+        except Exception as exc:
+            if not _rejects_input(exc):
+                raise
+            if len(indices) == 1:
+                refused[indices[0]] = f"{type(exc).__name__}: {exc}"
+                if len(refused) > _MAX_REJECTED_PER_CHUNK:
+                    raise refusal from exc
+                return
+            middle = len(indices) // 2
+            _embed(indices[:middle])
+            _embed(indices[middle:])
+            return
+        for index, vector in zip(indices, got):
+            vectors[index] = vector
+
+    middle = len(texts) // 2
+    _embed(range(middle))
+    _embed(range(middle, len(texts)))
+    return vectors, refused
+
+
 def _embed_frame(frame: "pd.DataFrame", params: EmbedParams) -> "pd.DataFrame":
     """Embed *frame*'s ``text`` column as passages into ``metadata["embedding"]``.
 
     Never raises. A failure leaves every row without an embedding and the
     reason in ``frame.attrs``, which is what lets the caller retry the chunk,
-    log why it failed, and still write the chunks that worked.
+    log why it failed, and still write the chunks that worked. A text the
+    endpoint refuses on its own loses only its own row, with a warning naming
+    the row; the rest of the chunk is embedded.
     """
     out = frame.copy()
     # A fresh dict per row: the caller's row dicts are not ours to mutate.
@@ -338,8 +430,17 @@ def _embed_frame(frame: "pd.DataFrame", params: EmbedParams) -> "pd.DataFrame":
         dict(m) if isinstance(m, dict) else {}
         for m in out.get("metadata", [None] * len(out))
     ]
+    texts = list(out.get("text", [""] * len(out)))
+    refused: dict[int, str] = {}
+    split_after: str | None = None
     try:
-        vectors = embed_texts(list(out.get("text", [""] * len(out))), params, "passage")
+        try:
+            vectors = embed_texts(texts, params, "passage")
+        except Exception as exc:
+            if len(texts) < 2 or not _rejects_input(exc):
+                raise
+            split_after = f"{type(exc).__name__}: {exc}"
+            vectors, refused = _embed_around_rejected(texts, params, exc)
     except Exception as exc:
         out.attrs[_ERROR_ATTR] = f"{type(exc).__name__}: {exc}"
         out.attrs[_FATAL_ATTR] = _is_fatal(exc)
@@ -347,6 +448,28 @@ def _embed_frame(frame: "pd.DataFrame", params: EmbedParams) -> "pd.DataFrame":
     for metadata, vector in zip(out["metadata"], vectors):
         if vector is not None:
             metadata["embedding"] = vector
+    for index, reason in refused.items():
+        logger.warning(
+            "Embedding endpoint refused row %s; leaving it unembedded: %s",
+            out["metadata"].iloc[index].get("id", f"#{index}"),
+            reason,
+        )
+    if split_after is not None and not refused:
+        # Split, but no text was refused on its own: every row is embedded,
+        # at the cost of the extra requests. Say so, since it repeats on every
+        # chunk the endpoint refuses this way.
+        logger.warning(
+            "Embedding endpoint refused a request for %d text(s) but none of the "
+            "texts on its own; embedded them in smaller requests. Refusal: %s",
+            len(texts),
+            split_after,
+        )
+    if refused and all(vector is None for vector in vectors):
+        # Every text sent was refused. A retry would send the same texts to be
+        # refused again, so fail the chunk as a refused chunk failed before it
+        # was split: at once, with the endpoint's reason.
+        out.attrs[_ERROR_ATTR] = next(iter(refused.values()))
+        out.attrs[_FATAL_ATTR] = True
     return out
 
 
