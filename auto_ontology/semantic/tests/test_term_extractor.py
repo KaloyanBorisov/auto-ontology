@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import pytest
+
 from auto_ontology.semantic.models import (
     ColumnAttributeSpec,
     RawTableTermsResult,
     RawTermProposal,
     TermColumnRef,
 )
+from auto_ontology.semantic import term_extractor
 from auto_ontology.semantic.term_extractor import _sanitize_result
 
 
@@ -106,7 +109,13 @@ def test_sanitize_keeps_llm_synonyms_cleaned() -> None:
             RawTermProposal(
                 name="Tax Office",
                 description="Териториална дирекция на НАП.",
-                synonyms=["  данъчна служба ", "Tax Office", "ТД на НАП", "данъчна служба", ""],
+                synonyms=[
+                    "  данъчна служба ",
+                    "Tax Office",
+                    "ТД на НАП",
+                    "данъчна служба",
+                    "",
+                ],
                 attributes=[TermColumnRef(source_column="code", display_name="Code")],
             )
         ]
@@ -130,7 +139,9 @@ def test_language_instruction_asks_for_language_and_context(monkeypatch) -> None
     from auto_ontology.semantic.domain import output_language_instruction
 
     monkeypatch.setenv("SEMANTIC_OUTPUT_LANGUAGE", "Bulgarian")
-    monkeypatch.setenv("SEMANTIC_CONTEXT", "NRA registry exports; EGN is a personal ID.")
+    monkeypatch.setenv(
+        "SEMANTIC_CONTEXT", "NRA registry exports; EGN is a personal ID."
+    )
     text = output_language_instruction()
     assert "Write every description in Bulgarian" in text
     assert "Keep Term names and display_name labels in English" in text
@@ -146,7 +157,11 @@ def test_extract_term_sends_the_instruction(monkeypatch) -> None:
     def _fake(_client, messages, model):
         seen.append(messages[0].content)
         return RawTableTermsResult(
-            terms=[RawTermProposal(name="Tax Office", description="ТД", synonyms=["данъчна служба"])]
+            terms=[
+                RawTermProposal(
+                    name="Tax Office", description="ТД", synonyms=["данъчна служба"]
+                )
+            ]
         )
 
     monkeypatch.setattr(term_extractor, "invoke_with_structured_output", _fake)
@@ -157,3 +172,101 @@ def test_extract_term_sends_the_instruction(monkeypatch) -> None:
 
     assert "Write every description in Bulgarian" in seen[0]
     assert result.terms[0].synonyms == ["данъчна служба"]
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("Customer Order", "Customer Order"),
+        ("Numéro Client", "Numéro Client"),
+        ("受注", "受注"),
+        ("주문 내역", "주문 내역"),
+        # Still rejected, as before: lowercase start, double space, leading digit.
+        ("purchase order", "Fallback"),
+        ("Order  Date", "Fallback"),
+        ("2nd Order", "Fallback"),
+        ("unknown", "Fallback"),
+    ],
+)
+def test_llm_labels_are_accepted_in_any_script(label: str, expected: str) -> None:
+    assert term_extractor._normalize_label(label, fallback="Fallback") == expected
+
+
+# --------------------------------------------------------------------------
+# Placeholder Terms say they are placeholders (#533)
+# --------------------------------------------------------------------------
+
+
+def _specs() -> list[ColumnAttributeSpec]:
+    return [
+        ColumnAttributeSpec(source_column="adufuturehorizon", name="adufuturehorizon"),
+        ColumnAttributeSpec(source_column="ddlotsize", name="ddlotsize"),
+    ]
+
+
+def test_a_failed_model_call_yields_a_placeholder_that_says_why(monkeypatch) -> None:
+    monkeypatch.setattr(term_extractor, "get_llm_client", lambda **_: object())
+    monkeypatch.setattr(
+        term_extractor, "invoke_with_structured_output", lambda *a, **k: None
+    )
+
+    result = term_extractor.extract_term({"name": "ibp_location_product"}, {}, _specs())
+
+    assert [term.name for term in result.terms] == ["Ibp Location Product"]
+    assert result.fallback_reason == "the model returned no structured result"
+
+
+def test_a_proposal_with_no_terms_yields_a_placeholder() -> None:
+    """A proposed Term with a bad name is renamed after the table, not dropped,
+    so only an empty proposal reaches this fallback."""
+    raw = RawTableTermsResult(terms=[])
+
+    result = _sanitize_result(raw, table={"name": "orders"}, specs=_specs())
+
+    assert result.fallback_reason == "no proposed Term survived validation"
+
+
+def test_no_candidate_columns_yields_a_placeholder() -> None:
+    result = term_extractor.extract_term({"name": "orders"}, {}, [])
+
+    assert result.fallback_reason == "no candidate columns"
+
+
+def test_a_real_proposal_is_not_marked_as_a_placeholder() -> None:
+    raw = RawTableTermsResult(
+        terms=[
+            RawTermProposal(
+                name="Location Product",
+                description="A product stocked at a location",
+                attributes=[
+                    TermColumnRef(source_column="ddlotsize", display_name="Lot Size")
+                ],
+            )
+        ]
+    )
+
+    result = _sanitize_result(
+        raw, table={"name": "ibp_location_product"}, specs=_specs()
+    )
+
+    assert result.fallback_reason is None
+
+
+def test_every_column_description_prompt_carries_the_language(monkeypatch) -> None:
+    from auto_ontology.semantic import deterministic
+    from auto_ontology.semantic.models import ColumnDescriptionResult
+
+    monkeypatch.setenv("SEMANTIC_OUTPUT_LANGUAGE", "Bulgarian")
+    seen: list[str] = []
+
+    def _fake(_client, messages, model):
+        seen.append(messages[0].content)
+        return ColumnDescriptionResult(descriptions=[])
+
+    monkeypatch.setattr(deterministic, "invoke_with_structured_output", _fake)
+    monkeypatch.setattr(deterministic, "get_llm_client", lambda **_: None)
+
+    deterministic.describe_columns("Any prompt.", "Columns:", ["code"])
+
+    assert seen[0].startswith("Any prompt.")
+    assert "Write every description in Bulgarian" in seen[0]

@@ -25,6 +25,29 @@ logger = logging.getLogger(__name__)
 # enough to stop within milliseconds, rare enough to cost nothing measurable.
 _PROGRESS_INTERVAL = 10_000
 
+# SQLite matches identifiers case-insensitively for ASCII letters only, so "Ä"
+# and "ä" stay distinct tables; ``str.casefold`` would merge them.
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+#: SQLite storage classes, as the catalog type of a column declared without one.
+_STORAGE_CLASS_TYPES = {
+    "integer": "INTEGER",
+    "real": "REAL",
+    "text": "TEXT",
+    "blob": "BLOB",
+}
+#: Non-null values sampled to infer the type of a column declared without one.
+_TYPE_SAMPLE_ROWS = 1000
+
+
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _fold_identifier(name: str) -> str:
+    return name.translate(_ASCII_LOWER)
+
 
 def _sqlite_path_from_connection_string(connection_string: str) -> Path:
     """Resolve a ``sqlite:///`` URI or bare filesystem path to a ``.sqlite`` file."""
@@ -50,6 +73,7 @@ class SQLiteDatabase(SQLDatabase):
     """
 
     supports_statement_timeout = True
+    supports_read_only = True
 
     def __init__(self, connection_string: str) -> None:
         db_path = _sqlite_path_from_connection_string(connection_string)
@@ -102,13 +126,28 @@ class SQLiteDatabase(SQLDatabase):
         parameters: Optional[list] = None,
         *,
         timeout_s: float | None = None,
+        read_only: bool = False,
     ) -> pd.DataFrame:
         """Run *sql*; with *timeout_s*, abort it and raise :class:`StatementTimeout`.
+
+        *read_only* turns on ``PRAGMA query_only`` for the call, so SQLite
+        refuses writes; it is switched back off afterwards.
 
         SQLite has no statement timeout, so a progress handler checks the clock
         every few thousand VM instructions and aborts once the deadline passes.
         Connections are per thread, so the handler only ever sees this call.
         """
+        if read_only:
+            conn = self._conn
+            previous = conn.execute("PRAGMA query_only").fetchone()[0]
+            conn.execute("PRAGMA query_only = ON")
+            try:
+                return self.execute(sql, parameters, timeout_s=timeout_s)
+            finally:
+                try:
+                    conn.execute(f"PRAGMA query_only = {int(previous)}")
+                except sqlite3.Error:
+                    logger.warning("Could not restore PRAGMA query_only")
         if timeout_s is None:
             return self._execute(sql, parameters)
 
@@ -132,7 +171,7 @@ class SQLiteDatabase(SQLDatabase):
             return pd.DataFrame()
         rows = cur.fetchall()
         return pd.DataFrame(
-            [dict(row) for row in rows], columns=[col[0] for col in cur.description]
+            [tuple(row) for row in rows], columns=[col[0] for col in cur.description]
         )
 
     def get_tables(self) -> pd.DataFrame:
@@ -158,19 +197,63 @@ class SQLiteDatabase(SQLDatabase):
         tables = self.get_tables()
         rows: list[dict[str, object]] = []
         for table_name in tables["table_name"]:
-            info = self._conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
-            for cid, name, data_type, notnull, _default, _pk in info:
+            info = self._conn.execute(f'PRAGMA table_xinfo("{table_name}")').fetchall()
+            if not info:
+                info = self._conn.execute(
+                    f'PRAGMA table_info("{table_name}")'
+                ).fetchall()
+                for cid, name, data_type, notnull, _default, _pk in info:
+                    rows.append(
+                        {
+                            "table_schema": "main",
+                            "table_name": table_name,
+                            "column_name": name,
+                            "data_type": data_type
+                            or self._stored_type(table_name, name),
+                            "is_nullable": not notnull,
+                            "ordinal_position": cid + 1,
+                        }
+                    )
+                continue
+
+            position = 1
+            for _cid, name, data_type, notnull, _default, _pk, hidden in info:
+                if hidden == 1:
+                    continue
                 rows.append(
                     {
                         "table_schema": "main",
                         "table_name": table_name,
                         "column_name": name,
-                        "data_type": data_type or "TEXT",
+                        "data_type": data_type or self._stored_type(table_name, name),
                         "is_nullable": not notnull,
-                        "ordinal_position": cid + 1,
+                        "ordinal_position": position,
                     }
                 )
+                position += 1
         return pd.DataFrame(rows)
+
+    def _stored_type(self, table_name: str, column_name: str) -> str:
+        """The storage class most of an undeclared column's values have.
+
+        SQLite gives a column declared without a type no type affinity, so each
+        value keeps the type it was written with, and ``'1'`` never equals
+        ``1``. Calling such a column TEXT tells a query writer to quote its
+        integer keys, which then match no rows. A sample of the stored values
+        gives the type comparisons against the column need. An empty column, or
+        one that can't be read, stays TEXT.
+        """
+        column = _quote(column_name)
+        try:
+            row = self._conn.execute(
+                f"SELECT typeof({column}) FROM "
+                f"(SELECT {column} FROM {_quote(table_name)} "
+                f"WHERE {column} IS NOT NULL LIMIT {_TYPE_SAMPLE_ROWS}) "
+                f"GROUP BY typeof({column}) ORDER BY COUNT(*) DESC LIMIT 1"
+            ).fetchone()
+        except sqlite3.Error:
+            return "TEXT"
+        return _STORAGE_CLASS_TYPES.get(row[0], "TEXT") if row else "TEXT"
 
     def get_queries(self, hours: int = 24) -> pd.DataFrame:
         return pd.DataFrame(columns=["end_time", "query_text"])
@@ -206,20 +289,61 @@ class SQLiteDatabase(SQLDatabase):
         return pd.DataFrame(rows)
 
     def get_fks(self) -> pd.DataFrame:
+        """Foreign keys, naming each column as the catalog stores it.
+
+        ``PRAGMA foreign_key_list`` reports the constraint as it was written:
+        ``REFERENCES parent`` (no column list, meaning the parent's primary key)
+        leaves the referenced column empty, and names keep whatever case the
+        DDL used, which SQLite matches case-insensitively. Both are resolved
+        against the declared tables here, so ``add_fks`` can find every column
+        instead of silently dropping the key.
+        """
         tables = self.get_tables()
+        declared = {_fold_identifier(name): name for name in tables["table_name"]}
+        table_info: dict[str, list] = {}
+
+        def columns_of(table_name: str) -> list:
+            if table_name not in table_info:
+                info = self._conn.execute(
+                    f'PRAGMA table_xinfo("{table_name}")'
+                ).fetchall()
+                if not info:
+                    table_info[table_name] = self._conn.execute(
+                        f'PRAGMA table_info("{table_name}")'
+                    ).fetchall()
+                else:
+                    table_info[table_name] = [c for c in info if c[6] != 1]
+            return table_info[table_name]
+
+        def declared_column(table_name: str, column_name: str) -> str:
+            for column in columns_of(table_name):
+                if _fold_identifier(column[1]) == _fold_identifier(column_name):
+                    return column[1]
+            return column_name
+
         rows: list[dict[str, object]] = []
         for table_name in tables["table_name"]:
             fks = self._conn.execute(
                 f'PRAGMA foreign_key_list("{table_name}")'
             ).fetchall()
-            for _id, _seq, ref_table, from_col, ref_col, *_rest in fks:
+            for _id, seq, ref_table, from_col, ref_col, *_rest in fks:
+                parent = declared.get(_fold_identifier(ref_table))
+                if parent is not None:
+                    if ref_col is None:
+                        key = sorted(
+                            (c for c in columns_of(parent) if c[5] > 0),
+                            key=lambda c: c[5],
+                        )
+                        ref_col = key[seq][1] if seq < len(key) else None
+                    else:
+                        ref_col = declared_column(parent, ref_col)
                 rows.append(
                     {
                         "table_schema": "main",
                         "table_name": table_name,
-                        "column_name": from_col,
+                        "column_name": declared_column(table_name, from_col),
                         "referenced_schema": "main",
-                        "referenced_table": ref_table,
+                        "referenced_table": parent or ref_table,
                         "referenced_column": ref_col,
                     }
                 )

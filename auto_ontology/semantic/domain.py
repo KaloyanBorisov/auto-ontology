@@ -53,7 +53,7 @@ def output_language_instruction() -> str:
 
     ``SEMANTIC_OUTPUT_LANGUAGE`` (e.g. ``Bulgarian``) asks for descriptions and
     extra synonyms in that language; Term names and display labels stay in
-    English, which the label validation requires. ``SEMANTIC_CONTEXT`` is free
+    English. ``SEMANTIC_CONTEXT`` is free
     text about the source data (what the abbreviations mean, where it comes
     from). Both unset returns "" and leaves the upstream prompts unchanged.
     """

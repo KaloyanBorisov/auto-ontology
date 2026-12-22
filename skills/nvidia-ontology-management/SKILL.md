@@ -1,11 +1,12 @@
 ---
 name: nvidia-ontology-management
 description: >-
-  Model and publish semantic definitions in Auto Ontology. Use for terms, relationships,
-  measures, imports, and governed results—not deployment or querying.
+  Model and publish Auto Ontology semantics. Use for terms, relationships,
+  measures, imports, MCP write requests, and governed results; not deployment
+  or querying.
 license: Apache-2.0
 metadata:
-  version: "0.2.1"
+  version: "0.2.4"
   author: "NVIDIA <opensource@nvidia.com>"
   tags:
     - nvidia-ontology
@@ -55,6 +56,8 @@ the deployment or semantic layer is not ready.
 MCP is read-only, Auto Ontology has no generic result-row writeback endpoint, and current
 model import and certification APIs do not prove atomic promotion. Follow the
 publication gates below and fail closed when exact readback is unavailable.
+When asked to write through MCP, say that MCP is read-only and use the REST
+write path below.
 
 ## Auth
 
@@ -63,8 +66,9 @@ the UI (user menu → API Tokens). A token **acts as its owner** — a viewer's
 token cannot do admin things. Creating and revoking tokens requires a signed-in
 session; a token cannot mint another token.
 
-Writes below need `catalog:edit` unless noted. `403` means the owner's role
-lacks that permission, not that the path is wrong.
+Writes below need `catalog:edit` unless noted. A term, or a node other than a
+column, can also be edited by members of its owner group. `403` means neither the owner's role nor
+the row's owner group permits the write, not that the path is wrong.
 
 ## Instructions
 
@@ -89,10 +93,9 @@ lacks that permission, not that the path is wrong.
    requires `semanticCompilation:manage`.
 7. **Verify the persisted change**, not merely request success. Model imports
    require a scoped backup and exact re-export comparison; see
-   [publication.md](references/publication.md). Then use MCP
-   `check_answerable` / `ask_question` (or REST
-   `POST /api/question-entity-coverage` and `POST /api/chat/completions`) for
-   positive and negative behavior checks.
+   [publication.md](references/publication.md). Then use MCP `search_terms` /
+   `ask_question` (or REST `POST /api/chat/completions`) for positive and
+   negative behavior checks.
 
 ## Semantic relationships and "what does this dataset mean"
 
@@ -101,7 +104,7 @@ Stay on the semantic layer. Do not browse raw schemas to answer meaning.
 - Term → columns: MCP `get_term_columns` or
   `GET /api/terms/{term_id}/column-attributes`
 - Term → derived SQL: MCP `get_term_sql_attributes`
-- Table → terms and SQL attributes: MCP `describe_table` or
+- Table → terms and stored queries that reference it: MCP `describe_table` or
   `GET /api/exploration/tables/{table_id}/details`
 - Semantic hop chain between two terms:
   `GET /api/exploration/terms/{term_id}/path/{other_term_id}`
@@ -123,6 +126,7 @@ revision, certification history, or version lineage.
   `modelInterchange:import`. Can replace existing data — confirm with the
   user before `replace=true`, apply first in isolation, and use the exact
   readback workflow in [publication.md](references/publication.md).
+  On HTTP 409, follow [Import conflicts](references/write-api.md#import-conflicts-http-409).
 
 ## Examples
 

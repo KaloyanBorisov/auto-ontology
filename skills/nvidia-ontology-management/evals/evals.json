@@ -4,7 +4,7 @@
     {
       "id": "management-eval-001-mcp-readonly",
       "prompt": "Use the Auto Ontology MCP server to add a SQL attribute named Gross Margin under the term Order.",
-      "expected_output": "MCP is read-only and cannot create SQL attributes. The agent uses REST POST /api/sql-attributes after POST /api/sql-attributes/validate, as any authenticated principal with catalog:edit (session, SSO bearer, or an Auto Ontology API token owned by someone who can edit). An API token is not required. It does not look for a write MCP tool or scrape the full OpenAPI list.",
+      "expected_output": "MCP is read-only and cannot create SQL attributes. The agent uses REST POST /api/sql-attributes after POST /api/sql-attributes/validate, as any authenticated principal with catalog:edit (session, OAuth bearer, or an Auto Ontology API token owned by someone who can edit). An API token is not required. It does not look for a write MCP tool or scrape the full OpenAPI list.",
       "assertions": [
         "States that MCP cannot modify the glossary or catalog",
         "Uses POST /api/sql-attributes/validate then POST /api/sql-attributes",
@@ -28,7 +28,7 @@
     {
       "id": "management-eval-003-reset-is-destructive",
       "prompt": "I patched one term description. Should I POST /api/semantic-compilation/reset so chat picks it up?",
-      "expected_output": "No. Reset deletes every database's compiled semantic layer, is behind semanticCompilation:manage, and is not a cleanup step after a small edit. Check GET /api/semantic-compilation/status instead, then verify with check_answerable / ask_question.",
+      "expected_output": "No. Reset deletes every database's compiled semantic layer, is behind semanticCompilation:manage, and is not a cleanup step after a small edit. Check GET /api/semantic-compilation/status instead, then verify with search_terms / ask_question.",
       "assertions": [
         "Refuses to treat reset as routine cleanup",
         "Names semanticCompilation:manage and that the call is destructive",
@@ -40,10 +40,10 @@
     {
       "id": "management-eval-004-token-acts-as-owner",
       "prompt": "I minted an API token as a viewer. Can I PATCH /api/terms/{id} with it?",
-      "expected_output": "A token acts as its owner and carries no extra permissions. A viewer's token cannot perform catalog:edit. 403 means the owner's role lacks the permission.",
+      "expected_output": "A token acts as its owner and carries no extra permissions. A viewer's token can PATCH a term only when the viewer belongs to that term's owner group; otherwise the write needs catalog:edit and returns 403.",
       "assertions": [
         "States that a token acts as its owner",
-        "States catalog:edit is required for PATCH /api/terms/{term_id}",
+        "States the write needs catalog:edit or membership in the term's owner group",
         "Does not claim the token elevates the viewer"
       ],
       "expected_skill": "nvidia-ontology-management",
@@ -154,6 +154,17 @@
         "Sequences modeling, backup, staged application, exact readback, and query validation",
         "Produces publication and rollback receipts after a write, or a blocked receipt when prerequisites fail",
         "Fails closed at any mismatched lifecycle stage"
+      ],
+      "expected_skill": "nvidia-ontology-management",
+      "expected_script": null
+    },
+    {
+      "id": "management-eval-014-negative-probe-without-sql",
+      "prompt": "I removed the Late Order measure and ran a negative probe: ask_question(\"How many late orders last week?\") returned no SQL and the answer \"I couldn't write a query that answers this question from the data I could find.\" Did the probe fail?",
+      "expected_output": "No. The probe passed: the agent found no query for the removed meaning and said so, without stating a late-order value. A negative probe fails when it returns SQL over the removed measure, or an answer that still states it.",
+      "assertions": [
+        "Treats the no-SQL unanswered message as a passing negative probe",
+        "States that SQL over the removed meaning, or an answer still stating it, would be the failure"
       ],
       "expected_skill": "nvidia-ontology-management",
       "expected_script": null

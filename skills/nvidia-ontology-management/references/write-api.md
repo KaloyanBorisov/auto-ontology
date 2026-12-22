@@ -17,7 +17,7 @@ Call the **Next.js** origin (`APP_URL`, local `:3000`), not FastAPI `:3001`.
 | --- | --- | --- | --- |
 | GET | `/api/terms` | `catalog:read` | Query `query`, `skip`, `limit` |
 | GET | `/api/terms/{term_id}` | `catalog:read` | |
-| PATCH | `/api/terms/{term_id}` | `catalog:edit` | `TermUpdate`: `name`, `description`, `name_certified`, `description_certified`. Renaming invalidates cached SQL-attribute description suggestions. |
+| PATCH | `/api/terms/{term_id}` | `catalog:edit`, or the term's owner group (gateway admits `catalog:read`) | `TermUpdate`: `name`, `description`, `name_certified`, `description_certified`. Renaming invalidates cached SQL-attribute description suggestions. |
 
 There is no public "create empty term" POST on `/api/terms`. New terms arrive
 through compilation, ingest, or model import.
@@ -33,8 +33,8 @@ through compilation, ingest, or model import.
 
 | Method | Path | Permission | Notes |
 | --- | --- | --- | --- |
-| POST | `/api/sql-attributes/validate` | `catalog:edit` | Body: `expression`, optional `term_id`, optional `attribute_id`. Parse failure is **422**, not `valid: false`. |
-| POST | `/api/sql-attributes` | `catalog:edit` | `SqlAttributeCreate`: required `name`, `description`, `expression`, `term_id`; optional `source` (default `manual`). 201. |
+| POST | `/api/sql-attributes/validate` | `catalog:read` | Body: `expression`, optional `term_id`, optional `attribute_id`. Parse failure is **422**, not `valid: false`. |
+| POST | `/api/sql-attributes` | `catalog:edit` | `SqlAttributeCreate`: required `name`, `description`, `expression`, `term_id`; optional `source` (default `manual`). `expression` is a full query over catalog tables: `SELECT <expression> FROM <tables>` for a calculation, or `SELECT * FROM <tables> WHERE <condition>` for a filter. A bare expression is rejected with 422. 201. |
 | GET | `/api/sql-attributes/{attr_id}` | `catalog:read` | Also MCP `get_sql_attribute` |
 | PATCH | `/api/sql-attributes/{attr_id}` | `catalog:edit` | Metadata only (name/description). Does **not** change the SQL expression. |
 | PUT | `/api/sql-attributes/{attr_id}` | `catalog:edit` | Re-parses SQL and refreshes the embedding. Same required fields as create. |
@@ -46,7 +46,7 @@ through compilation, ingest, or model import.
 
 | Method | Path | Permission | Notes |
 | --- | --- | --- | --- |
-| PATCH | `/api/nodes/{node_id}` | `catalog:edit` | Mutable properties of a Database, Schema, Table, or Column node |
+| PATCH | `/api/nodes/{node_id}` | `catalog:edit`, or the node's owner group; columns need the role (gateway admits `catalog:read`) | Mutable properties of a Database, Schema, Table, or Column node |
 
 ## Compilation
 
@@ -56,12 +56,40 @@ through compilation, ingest, or model import.
 | PUT | `/api/configurations/semantic-compilation` | `semanticCompilation:manage` | Set `enabled`; enabling triggers a run best-effort. |
 | POST | `/api/semantic-compilation/reset` | `semanticCompilation:manage` | **Destructive and asynchronous.** Accepts a delete-and-rebuild of every database's compiled layer. 202 is not completion; poll and verify. Not cleanup after a small edit. |
 
+## Feature flags
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/configurations/feature-flags` | `featureFlag:read` | Every registered flag and its current value, for Settings > Management. |
+| PUT | `/api/configurations/feature-flags` | `featureFlag:manage` | Body is `key` and boolean `enabled`. An unknown key is 400. A stored value beats the env var and registry default on the next read. Enabling `semantic_compilation_enabled` triggers a run best-effort. |
+
 ## Model interchange
 
 | Method | Path | Permission | Notes |
 | --- | --- | --- | --- |
 | POST | `/api/model/export` | `modelInterchange:export` | JSON body `ExportRequest`: catalog database **IDs** in `databases` (empty = all), `format` `auto_ontology` \| `ossie`. Response is YAML. |
 | POST | `/api/model/import` | `modelInterchange:import` | YAML import; request forms and query parameters are in the OpenAPI spec. Pitfall: `replace` defaults to true, so confirm with the user before importing over existing definitions. |
+
+### Import conflicts (HTTP 409)
+
+If an import returns HTTP 409 with `detail.code: model_import_conflict`, inspect
+`detail.conflicts` for the proposed IDs, existing IDs, and object paths. Export
+the target catalog and use its IDs for the matching objects, updating all
+references in the incoming document as well. Same-name catalog objects are never
+implicitly merged. Catalog and semantic identity conflicts are checked before
+writes; integrity conflicts encountered during the import roll back the entire
+transaction.
+
+If export omits an object, confirm that the reported path is the intended match
+before binding the document to its single `existing_ids` value. Do not apply
+that shortcut to `identity_path_mismatch`: inspect the existing object's
+exported path first, then either correct the incoming object's parent path and
+references or give a genuinely new object a distinct ID and path. When the
+conflict is ambiguous or requires catalog repair, follow `detail.resolution`
+instead. The same applies to `duplicate_payload_path` with an empty
+`existing_ids`, such as two new terms with different IDs and the same name: the
+export has no ID to bind to, so remove the duplicate or give each distinct
+object its own ID and path.
 
 For mutation and publication safeguards, use
 [publication.md](publication.md). Request success is not persisted parity.
@@ -93,8 +121,7 @@ All `catalog:read`:
 ## Verify after a write
 
 For model import, first re-export the same database-ID scope and compare exact
-persisted structure and properties. Then use MCP `check_answerable` and
-`ask_question` for positive and negative behavior checks. REST equivalents:
+persisted structure and properties. Then use MCP `search_terms` and
+`ask_question` for positive and negative behavior checks. REST equivalent:
 
-- `POST /api/question-entity-coverage`
 - `POST /api/chat/completions` (SSE; `chat:use`)
