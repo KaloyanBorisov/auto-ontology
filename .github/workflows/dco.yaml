@@ -46,7 +46,13 @@ jobs:
           # Merge commits are skipped; only the contributor's own commits count.
           # Assign first so a failing rev-list stops the job (set -e does not see
           # a failure inside the for-loop word list).
-          commits="$(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}")"
+          #
+          # Fork: commits already in upstream main are skipped too, so a PR that
+          # syncs the fork is not failed for upstream's own unsigned commits. If
+          # upstream cannot be fetched the job fails rather than guessing.
+          git fetch --quiet --no-tags https://github.com/NVIDIA/auto-ontology.git main
+          upstream="$(git rev-parse FETCH_HEAD)"
+          commits="$(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}" "^${upstream}")"
 
           for sha in $commits; do
             author_email="$(git log -1 --format='%ae' "$sha")"
